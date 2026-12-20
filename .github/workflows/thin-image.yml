@@ -1,0 +1,98 @@
+name: Thin image
+
+on:
+  push:
+    tags: ["thin-image/*"]
+permissions:
+  contents: read
+  packages: write
+jobs:
+  thin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - id: meta
+        run: |
+          set -euo pipefail
+          id=${GITHUB_REF_NAME#thin-image/}
+          sha=$(git rev-parse --short=12 HEAD)
+          repo_path=${GITHUB_REPOSITORY,,}
+          repo=ghcr.io/$repo_path
+          llama=$(sed -n 's/.*DEFAULT_LLAMA_IMAGE: &str = "\(.*\)";/\1/p' crates/lobo-proto/src/release.rs)
+          [ -n "$llama" ] || { echo "DEFAULT_LLAMA_IMAGE not found" >&2; exit 1; }
+          {
+            echo "id=$id"
+            echo "sha=$sha"
+            echo "repo=$repo"
+            echo "repo_path=$repo_path"
+            echo "llama=$llama"
+          } >> "$GITHUB_OUTPUT"
+      - name: Check that every model shard is reachable on Hugging Face
+        env:
+          ID: ${{ steps.meta.outputs.id }}
+        run: |
+          set -euo pipefail
+          entry=$(jq -ce --arg id "$ID" '.[] | select(.id == $id)' crates/lobo-proto/catalog.json) \
+            || { echo "Unknown model id: $ID" >&2; exit 1; }
+          repo=$(jq -r .repo <<< "$entry")
+          jq -c '[{file, size}] + (.extra_files // [])' <<< "$entry" | jq -c '.[]' | while read -r f; do
+            file=$(jq -r .file <<< "$f")
+            want=$(jq -r .size <<< "$f")
+            url="https://huggingface.co/$repo/resolve/main/$file"
+            len=$(curl -fsSIL "$url" | awk 'tolower($1)=="content-length:"{gsub("\r","",$2); val=$2} END{print val}')
+            echo "$file: content-length=$len want=$want"
+            [ "$len" = "$want" ] || { echo "Size mismatch for $file" >&2; exit 1; }
+          done
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: docker/pod/Dockerfile
+          target: thin
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          build-args: |
+            VERSION=sha-${{ steps.meta.outputs.sha }}
+            GIT_SHA=${{ steps.meta.outputs.sha }}
+            LLAMA_IMAGE=${{ steps.meta.outputs.llama }}
+          tags: ${{ steps.meta.outputs.repo }}:sha-${{ steps.meta.outputs.sha }}-thin
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ steps.meta.outputs.repo_path }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            io.lobocode.model=${{ steps.meta.outputs.id }}
+      - name: Smoke test
+        env:
+          REF: ${{ steps.meta.outputs.repo }}@${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /bin/sh "$REF" -c 'test ! -e /lobo/model.json && test -x /lobo/bin/cloudflared && test -x /app/llama-server && /lobo/lobo-agent version'
+      - name: Promote
+        env:
+          REF: ${{ steps.meta.outputs.repo }}@${{ steps.build.outputs.digest }}
+          TAG: ${{ steps.meta.outputs.repo }}:latest-${{ steps.meta.outputs.id }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create --prefer-index=false --tag "$TAG" "$REF"
+      - name: Verify anonymous manifest access
+        env:
+          TAG: latest-${{ steps.meta.outputs.id }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          token=$(curl --fail --silent --show-error 'https://ghcr.io/token?service=ghcr.io&scope=repository:${{ steps.meta.outputs.repo_path }}:pull' | jq -er .token) \
+            || { echo 'Anonymous token request failed; the package must be made public.' >&2; exit 1; }
+          curl --fail --silent --show-error -H "Authorization: Bearer $token" \
+            -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+            "https://ghcr.io/v2/${{ steps.meta.outputs.repo_path }}/manifests/$TAG" -o manifest.json \
+            || { echo 'Anonymous manifest access failed; the package must be made public.' >&2; exit 1; }
+          actual="sha256:$(sha256sum manifest.json | cut -d ' ' -f 1)"
+          [ "$actual" = "$DIGEST" ] || { echo 'Anonymous manifest digest mismatch' >&2; exit 1; }
+          echo "${{ steps.meta.outputs.repo }}:$TAG -> $DIGEST" >> "$GITHUB_STEP_SUMMARY"
